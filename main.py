@@ -1,161 +1,286 @@
-"""0/1 Knapsack Blitz — fastest exact solver.
+"""0/1 Knapsack Blitz - exact solver, stdlib only.
 
-Per case, picks the cheapest exact method for the bound the case meets:
-all-fit sum, meet-in-the-middle (n <= 30), capacity DP, or value DP.
-Reads /input/<id>.in, writes <output-dir>/<id>.out. Stdlib only.
+Per case: all-fit sum; Pareto meet-in-the-middle when n <= 30 and the
+tables are big; otherwise a sparse Pareto DP that hands over to a windowed
+capacity or value DP if its frontier grows as wide as the dense table.
 """
 
 import os
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from itertools import accumulate, compress
 
 INF = 1 << 62
+_buf = [0]
+_add = int.__add__
+_lt = int.__lt__
+_iszero = (0).__eq__
 
-# Reusable DP buffers, grown once to the largest size a file needs and
-# reset by C-speed slice assignment of the touched prefix only.
-_cap = []
-_zero = []
-_val = []
-_inf = []
+def _grow(need):
+    if len(_buf) < need:
+        _buf.extend([0] * (need - len(_buf)))
 
+# ---------------------------------------------------------------- MITM
+def _half(keys, wk, mask):
+    """Sorted list of subset keys (w << S | v) with weight <= W.
+    Pareto-pruned while pruning pays; plain doubling once it does not."""
+    lst = [0]
+    prune = True
+    for k in keys:
+        if prune:
+            lst = lst + [x + k for x in lst]
+            lst.sort()                      # merge of two sorted runs
+            if lst[-1] > wk:
+                del lst[bisect_right(lst, wk):]
+            n0 = len(lst)
+            vals = [x & mask for x in lst]
+            lst = list(compress(lst, map(_lt, accumulate(vals, max,
+                                    initial=-1), vals)))
+            if n0 > 4096 and len(lst) * 8 > n0 * 7:
+                prune = False
+        else:
+            lst += [x + k for x in lst]
+    if not prune:
+        lst.sort()
+        if lst[-1] > wk:
+            del lst[bisect_right(lst, wk):]
+    return lst
 
-def _grow(buf, fill, need):
-    if len(buf) < need:
-        buf.extend([fill] * (need - len(buf)))
+def _mitm(ws, vs, wcap, sumv):
+    sh = sumv.bit_length()
+    mask = (1 << sh) - 1
+    wk = (wcap << sh) | mask
+    keys = [(w << sh) | v for w, v in zip(ws, vs)]
+    h = len(keys) // 2
+    a = _half(keys[:h], wk, mask)
+    b = _half(keys[h:], wk, mask)
+    if len(a) > len(b):
+        a, b = b, a
+    # Each a needs the best b with weight <= W - wa. Query keys
+    # (W - wa + 1) << sh sort after every b of weight <= W - wa and before
+    # every heavier nonempty b (b values are >= 1), so one stable sort of
+    # b + queries and a running max answers all queries at C speed.
+    a.reverse()
+    wq = (wcap + 1) << sh
+    q = [wq - x + (x & mask) for x in a]
+    m = b[1:] + q
+    m.sort()
+    vals = [x & mask for x in m]
+    best = compress(accumulate(vals, max), map(_iszero, vals))
+    return max(map(_add, best, [x & mask for x in a]))
 
+# ------------------------------------------------- Pareto -> dense DP
+def _lower_bound(items, wcap):
+    """Value of a feasible greedy solution (float ratio only orders it)."""
+    lb = 0
+    room = wcap
+    for w, v in sorted(items, key=lambda t: t[1] / t[0], reverse=True):
+        if w <= room:
+            room -= w
+            lb += v
+    return lb
 
-def _cap_dp(ws, vs, weff):
-    """Max value with capacity weff. dp[c] = best value at weight <= c."""
-    need = weff + 1
-    _grow(_cap, 0, need)
-    _grow(_zero, 0, need)
-    dp = _cap
-    dp[:need] = _zero[:need]
-    for w, v in zip(ws, vs):
-        # Both slices are snapshots of the pre-item state, so each item
-        # is used at most once. Comprehension beats an explicit loop.
-        dp[w:need] = [a if a >= b + v else b + v
-                      for a, b in zip(dp[w:need], dp[:need - w])]
-    return dp[weff]
+def _cap_from(lst, sh, mask, rest, wcap, rem):
+    """Dense dp[c] = best value at weight <= c, seeded from the frontier,
+    then the remaining items with the window [W - weight to come, W]."""
+    _grow(wcap + 1)
+    dp = _buf
+    pw = 0
+    pv = 0
+    for x in lst:
+        w = x >> sh
+        v = x & mask
+        if w > pw:
+            dp[pw:w] = [pv] * (w - pw)
+            pw = w
+        if v > pv:
+            pv = v
+    dp[pw:wcap + 1] = [pv] * (wcap + 1 - pw)
+    hi = wcap + 1
+    for w, v in rest:
+        rem -= w
+        lo = wcap - rem
+        if lo < w:
+            lo = w
+        dp[lo:hi] = [a if a > (c := b + v) else c
+                     for a, b in zip(dp[lo:hi], dp[lo - w:hi - w])]
+    return dp[wcap]
 
-
-def _val_dp(ws, vs, wcap, sumv):
-    """Min weight for each exact value; answer is the largest value
-    whose min weight fits. dp[v] = min weight reaching value v."""
-    need = sumv + 1
-    _grow(_val, INF, need)
-    _grow(_inf, INF, need)
-    dp = _val
-    dp[:need] = _inf[:need]
-    dp[0] = 0
-    cur = 0
-    for w, v in zip(ws, vs):
-        dp[v:v + cur + 1] = [a if a <= b + w else b + w
-                             for a, b in zip(dp[v:v + cur + 1],
-                                             dp[:cur + 1])]
-        cur += v
-    while cur > 0 and dp[cur] > wcap:
+def _val_from(lst, sh, mask, rest, wcap, cur, vrem, lb):
+    """Dense dp[x] = min weight reaching value >= x, seeded from the
+    frontier; only x >= LB - (value still to come) can matter."""
+    _grow(cur + vrem + 1)
+    dp = _buf
+    pos = 0
+    for x in lst:
+        v = x & mask
+        if v >= pos:
+            dp[pos:v + 1] = [x >> sh] * (v + 1 - pos)
+            pos = v + 1
+    dp[pos:cur + 1] = [INF] * (cur + 1 - pos)
+    for w, v in rest:
+        nc = cur + v
+        dp[cur + 1:nc + 1] = [INF] * v
+        vrem -= v
+        lo = lb - vrem
+        if lo < v:
+            lo = v
+        if nc >= lo:
+            dp[lo:nc + 1] = [a if a < (c := b + w) else c
+                             for a, b in zip(dp[lo:nc + 1],
+                                             dp[lo - v:nc + 1 - v])]
+        cur = nc
+    while dp[cur] > wcap:
         cur -= 1
     return cur
 
-
-def _mitm(ws, vs, wcap):
-    """Meet in the middle. Halves split by balanced weight sums, the
-    second half Pareto-pruned (increasing weight, strictly increasing
-    best value), the first half matched with bisect (<=, exact fits
-    included)."""
-    order = sorted(range(len(ws)), key=lambda i: -ws[i])
-    h1w, h1v, h2w, h2v = [], [], [], []
-    s1 = s2 = 0
-    for i in order:
-        if s1 <= s2:
-            h1w.append(ws[i])
-            h1v.append(vs[i])
-            s1 += ws[i]
+def _pareto(items, wcap, tot, sumv, use_cap):
+    """Exact sparse DP over (weight, value) Pareto points, keys packed as
+    w << S | v. Prunes: weight > W; dominated points; all points light
+    enough to take every remaining item collapse to the best one; points
+    that cannot reach the greedy bound even with every remaining item.
+    Hands over to dense DP when the frontier gets too wide."""
+    items.sort(reverse=True)
+    lb = _lower_bound(items, wcap)
+    sh = sumv.bit_length()
+    mask = (1 << sh) - 1
+    wk = (wcap << sh) | mask
+    keyv = mask.__and__
+    lst = [0]
+    rem = tot
+    vrem = sumv
+    n = len(items)
+    for i in range(n):
+        w, v = items[i]
+        k = (w << sh) | v
+        rem -= w
+        vrem -= v
+        lst += [x + k for x in lst]
+        lst.sort()
+        if lst[-1] > wk:
+            del lst[bisect_right(lst, wk):]
+        vals = [x & mask for x in lst]
+        lst = list(compress(lst, map(_lt, accumulate(vals, max, initial=-1),
+                                     vals)))
+        thr = wcap - rem
+        if thr > 0:
+            j = bisect_right(lst, (thr << sh) | mask)
+            if j > 1:
+                del lst[:j - 1]
+        need = lb - vrem
+        if need > 0:
+            j = bisect_left(lst, need, key=keyv)
+            if j:
+                del lst[:j]
+        # One Pareto step costs ~4x a dense cell per point; hand over
+        # once the frontier is wider than a quarter of the dense window.
+        if use_cap:
+            p = tot - rem
+            width = (wcap if p > wcap else p) - (thr if thr > 0 else 0)
         else:
-            h2w.append(ws[i])
-            h2v.append(vs[i])
-            s2 += ws[i]
-    subs2 = [(0, 0)]
-    for w, v in zip(h2w, h2v):
-        subs2 += [(sw + w, sv + v) for sw, sv in subs2]
-    subs2.sort()
-    pw = []
-    pv = []
-    best = -1
-    for w, v in subs2:
-        if v > best:
-            best = v
-            pw.append(w)
-            pv.append(v)
-    subs1 = [(0, 0)]
-    for w, v in zip(h1w, h1v):
-        subs1 += [(sw + w, sv + v) for sw, sv in subs1]
-    ans = 0
-    for w, v in subs1:
-        rem = wcap - w
-        if rem < 0:
-            continue
-        j = bisect_right(pw, rem) - 1
-        if j >= 0:
-            tot = v + pv[j]
-            if tot > ans:
-                ans = tot
-    return ans
+            width = sumv - vrem - (need if need > 0 else 0)
+        if len(lst) * 4 > width and i + 1 < n:
+            rest = items[i + 1:]
+            if use_cap:
+                return _cap_from(lst, sh, mask, rest, wcap, rem)
+            return _val_from(lst, sh, mask, rest, wcap, sumv - vrem, vrem,
+                             lb)
+    return lst[-1] & mask
 
+def _top_per_weight(items, wcap):
+    """At most W // w items of weight w fit; keep the most valuable."""
+    items.sort(reverse=True)
+    out = []
+    lw = -1
+    left = 0
+    for it in items:
+        w = it[0]
+        if w != lw:
+            lw = w
+            left = wcap // w
+        if left:
+            left -= 1
+            out.append(it)
+    return out
 
-def _solve(ws, vs, wcap, sumw, sumv):
-    n = len(ws)
-    if n == 0 or wcap == 0:
-        return 0
-    if sumw <= wcap:
+def _top_per_value(items, wcap):
+    """No feasible set has more than kmax items; per value keep the
+    kmax lightest."""
+    kmax = bisect_right(list(accumulate(sorted([w for w, _ in items]))),
+                        wcap)
+    items.sort(key=lambda t: (t[1], t[0]))
+    out = []
+    lv = -1
+    left = 0
+    for it in items:
+        v = it[1]
+        if v != lv:
+            lv = v
+            left = kmax
+        if left:
+            left -= 1
+            out.append(it)
+    return out
+
+# ------------------------------------------------------------ driver
+def _solve(items, wcap):
+    n = len(items)
+    tot = 0
+    sumv = 0
+    for w, v in items:
+        tot += w
+        sumv += v
+    if tot <= wcap:
         return sumv
-    weff = wcap if wcap < sumw else sumw
-    cap_cost = n * weff
-    val_cost = n * sumv
+    cap_cells = n * wcap
+    val_cells = n * sumv
     if n <= 30:
-        mitm_cost = ((1 << (n // 2)) + (1 << (n - n // 2))) * 4
-        if mitm_cost < cap_cost and mitm_cost < val_cost:
-            return _mitm(ws, vs, wcap)
-    if cap_cost <= val_cost:
-        return _cap_dp(ws, vs, weff)
-    return _val_dp(ws, vs, wcap, sumv)
-
+        mitm_cost = (1 << (n - n // 2)) * 6
+        if mitm_cost < cap_cells and mitm_cost < val_cells:
+            return _mitm([w for w, _ in items], [v for _, v in items],
+                         wcap, sumv)
+    use_cap = cap_cells <= val_cells
+    if n > 30:
+        items = (_top_per_weight if use_cap else _top_per_value)(items, wcap)
+        tot = 0
+        sumv = 0
+        for w, v in items:
+            tot += w
+            sumv += v
+        if tot <= wcap:
+            return sumv
+    if use_cap:
+        if cap_cells <= 4096:
+            items.sort(reverse=True)
+            return _cap_from([0], 0, 0, items, wcap, tot)
+    elif val_cells <= 4096:
+        return _val_from([0], 0, 0, items, wcap, 0, sumv, 0)
+    return _pareto(items, wcap, tot, sumv, use_cap)
 
 def main():
     indir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    names = sorted(os.listdir(indir))
-    name = names[0]
+    name = sorted(os.listdir(indir))[0]
     with open(os.path.join(indir, name), "rb") as f:
-        data = f.read()
-    nums = list(map(int, data.split()))
-    p = 0
-    t = nums[0]
-    p = 1
+        nums = list(map(int, f.read().split()))
     out = []
-    for _ in range(t):
+    p = 1
+    for _ in range(nums[0]):
         n0 = nums[p]
         wcap = nums[p + 1]
         p += 2
-        ws = []
-        vs = []
-        sumw = 0
-        sumv = 0
-        for _ in range(n0):
-            w = nums[p]
-            v = nums[p + 1]
-            p += 2
-            if w <= wcap and v > 0:
-                ws.append(w)
-                vs.append(v)
-                sumw += w
-                sumv += v
-        out.append(str(_solve(ws, vs, wcap, sumw, sumv)))
+        e = p + 2 * n0
+        ws = nums[p:e:2]
+        vs = nums[p + 1:e:2]
+        p = e
+        if sum(ws) <= wcap:
+            out.append(str(sum(vs)))
+            continue
+        items = [(w, v) for w, v in zip(ws, vs) if w <= wcap and v]
+        out.append(str(_solve(items, wcap) if items else 0))
     outdir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     os.makedirs(outdir, exist_ok=True)
     stem = name[:-3] if name.endswith(".in") else name
     with open(os.path.join(outdir, stem + ".out"), "w") as f:
         f.write("\n".join(out) + "\n")
-
 
 if __name__ == "__main__":
     main()
