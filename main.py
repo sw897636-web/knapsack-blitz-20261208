@@ -178,7 +178,8 @@ def _pareto(items, wcap, tot, sumv, use_cap):
             width = (wcap if p > wcap else p) - (thr if thr > 0 else 0)
         else:
             width = sumv - vrem - (need if need > 0 else 0)
-        if len(lst) * 4 > width and i + 1 < n:
+        full = wcap if use_cap else sumv
+        if len(lst) * 4 > width and i + 1 < n and (full <= 1 << 23 or full <= width << 6):
             rest = items[i + 1:]
             if use_cap:
                 return _cap_from(lst, sh, mask, rest, wcap, rem)
@@ -275,7 +276,11 @@ def main():
             out.append(str(sum(vs)))
             continue
         items = [(w, v) for w, v in zip(ws, vs) if w <= wcap and v]
-        out.append(str(_solve(items, wcap) if items else 0))
+        base = 0
+        if 0 in ws:
+            base = sum(v for w, v in items if not w)
+            items = [it for it in items if it[0]]
+        out.append(str(base + (_solve(items, wcap) if items else 0)))
     outdir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     os.makedirs(outdir, exist_ok=True)
     stem = name[:-3] if name.endswith(".in") else name
